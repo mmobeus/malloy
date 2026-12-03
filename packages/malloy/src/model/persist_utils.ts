@@ -75,6 +75,61 @@ function isPersistent(
   return value.persist;
 }
 
+// --- fork-only, for `query-recorder.ts`. Not upstream. ------------------
+/**
+ * **The ModelDefs a persistence walk has run against — fork-only.**
+ *
+ * `isPersistent` writes `persist` into `modelDef.sourceRegistry[id]` as a LAZY
+ * CACHE (its own docstring says so), and `findPersistentDependencies` is its
+ * only caller. So a recorded `sourceRegistry` carries `persist` keys **iff a
+ * walk ran against that ModelDef before the recorder snapshotted it** — which
+ * is a fact about the host program's call sequence, not about the model text.
+ * The same text with the same options can be recorded in either state, so the
+ * port cannot derive it and a corpus that does not record it cannot be
+ * reproduced.
+ *
+ * `test/src/core/persist.spec.ts:1892` is the mechanism in one test:
+ * `loadModel(…).getModel()` then `model.getBuildPlan()` mutates THAT model, and
+ * the `source.getSQL()` loop compiles against the mutated object; the later
+ * `loadQuery(modelCode)` builds a DIFFERENT Model from the same text, never
+ * walked. **Two Model objects from one text, one of which had a public API call
+ * run against it** — not successive lifecycle states of one model.
+ *
+ * **NOT A `WeakSet` of walked ModelDefs — DERIVED FROM THE REGISTRY.**
+ *
+ * No object key survives to the record. `replayFor` re-emits a buffered call
+ * with the TERMINAL model, a different object from the one `getBuildPlan()`
+ * walked, so the registry reaching the record carries the walk's mutation while
+ * a flag keyed on the walked object would not. The ModelDef is shallow-copied
+ * at `parse-malloy.ts:763` for every newly translated dependency, and the walk
+ * runs against the IMPORTING model, mutating value objects the imported
+ * model's registry shares by reference, so keying on the `sourceRegistry`
+ * misses too.
+ *
+ * **So ask the data.** `isPersistent` is the only writer of `value.persist`, so
+ * a registry holding a defined `persist` IS a registry a walk reached, whatever
+ * copying happened in between. A separately kept set would be a second
+ * DESCRIPTION rather than a second witness, and it could not follow its
+ * subject through a copy.
+ *
+ * **This is not circular.** The crate does not read WHICH entries are keyed: it
+ * derives that from the entry's `contents` type (`sql_select | query_source`)
+ * and the value from the source's own annotation. The flag says only *a walk
+ * reached this registry*, which is a fact about the host's call sequence and is
+ * not recoverable from the model text — which is why it is recorded at all.
+ */
+
+/** Fork-only. True iff a persistence walk reached this model's registry. */
+export function hasPersistWalk(modelDef: unknown): boolean {
+  const reg = (modelDef as {sourceRegistry?: unknown} | null | undefined)
+    ?.sourceRegistry;
+  if (typeof reg !== 'object' || reg === null) return false;
+  return Object.values(
+    reg as Record<string, {persist?: boolean} | undefined | null>
+  ).some(v => v !== undefined && v !== null && v.persist !== undefined);
+}
+// --- end fork-only -----------------------------------------------------
+
 /**
  * One persistable source the walk found, and the sources it directly
  * references.
