@@ -4,8 +4,14 @@
  */
 
 import type {BooleanFilter, FilterParserResponse} from './filter_interface';
+import {rustFilterCore} from './rust-core';
 
-export const BooleanFilterExpression = {
+/**
+ * The TypeScript implementation. This is what runs, always, unless the
+ * experimental Rust core has been explicitly enabled — see ./rust-core.ts and
+ * RUST-PORT-NOTICE.md. Upstream Malloy has only this.
+ */
+const typescriptImpl = {
   parse(srcText: string): FilterParserResponse<BooleanFilter> {
     if (srcText.match(/^\s*$/)) {
       return {parsed: null, log: []};
@@ -52,5 +58,25 @@ export const BooleanFilterExpression = {
     }
     const n = bc.not ? 'not ' : '';
     return n + bc.operator;
+  },
+};
+
+export const BooleanFilterExpression = {
+  parse(srcText: string): FilterParserResponse<BooleanFilter> {
+    const rust = rustFilterCore();
+    if (rust) {
+      return JSON.parse(
+        rust.parseBoolean(srcText)
+      ) as FilterParserResponse<BooleanFilter>;
+    }
+    return typescriptImpl.parse(srcText);
+  },
+
+  unparse(bc: BooleanFilter | null): string {
+    const rust = rustFilterCore();
+    if (rust) {
+      return rust.unparseBoolean(JSON.stringify(bc ?? null));
+    }
+    return typescriptImpl.unparse(bc);
   },
 };

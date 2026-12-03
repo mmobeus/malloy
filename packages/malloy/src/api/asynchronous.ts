@@ -10,6 +10,90 @@ import type {URLReader} from '../runtime_types';
 import type {CacheManager} from './foundation';
 import {DEFAULT_LOG_RANGE} from './util';
 import {Timer} from '../timing';
+// fork-only: the crate drives a model compile against THESE fetchers first
+import {
+  driveCompile,
+  driveEnabled,
+  driveSkippedByFault,
+} from '../model/ast-substitute';
+import {makeSQLSourceDef, makeTableSourceDef} from './core';
+
+/**
+ * **The drive, on the asynchronous API** — the second host loop that holds
+ * fetchers (the other is `foundation/compile.ts`). The root
+ * text comes from the request's pre-supplied files or from `urls.readURL`,
+ * exactly where `fetchNeeds` would read it; table and sql schemas are
+ * converted with the same two functions `core.ts` uses for the needs the
+ * caller returns. A request extending another model is left to the caller's
+ * loop (declared `callerDriven` in `core.ts`) — the extend base is compiled
+ * inside the same loop and is not in hand before it runs.
+ */
+async function driveAgainstFetchers(
+  request: Malloy.CompileModelRequest,
+  fetchers: CompilerNeedFetch<InfoConnection>
+): Promise<void> {
+  if (!driveEnabled() || driveSkippedByFault()) return;
+  if (request.extend_model_url) return;
+  const url = request.model_url;
+  const supplied = request.compiler_needs?.files?.find(
+    f => f.url === url && f.contents !== undefined
+  );
+  let src: string | undefined = supplied?.contents;
+  if (src === undefined) {
+    try {
+      const info = await fetchers.urls.readURL(new URL(url));
+      src = typeof info === 'string' ? info : info.contents;
+    } catch {
+      return; // the caller's loop will meet the same failure
+    }
+  }
+  if (src === undefined || src.length === 0) return;
+  const dialectOf = async (name?: string) =>
+    (await fetchers.connections.lookupConnection(name)).dialectName;
+  await driveCompile({
+    url,
+    src,
+    importBaseURL: url,
+    restrictedMode: false,
+    host: {
+      readURL: async (u: URL) => {
+        const info = await fetchers.urls.readURL(u);
+        return typeof info === 'string' ? info : info.contents;
+      },
+      cachedModel: async (u: URL) => {
+        const cm = fetchers.cacheManager;
+        if (cm === undefined) return undefined;
+        const cached = await cm.getCachedModelDef(fetchers.urls, u.toString());
+        return cached
+          ? {
+              contents: cached.modelDef.contents,
+              exports: cached.modelDef.exports,
+              dependencies: cached.modelDef.dependencies,
+            }
+          : undefined;
+      },
+      dialectOf,
+      fetchTable: async (connectionName: string, tablePath: string) => {
+        const connection =
+          await fetchers.connections.lookupConnection(connectionName);
+        const schema = await connection.fetchSchemaForTable(tablePath);
+        return makeTableSourceDef(
+          {connection_name: connectionName, name: tablePath, schema},
+          connection.dialectName
+        ) as unknown as Record<string, unknown>;
+      },
+      fetchSQL: async (connectionName: string, selectStr: string) => {
+        const connection =
+          await fetchers.connections.lookupConnection(connectionName);
+        const schema = await connection.fetchSchemaForSQLQuery(selectStr);
+        return makeSQLSourceDef(
+          {connection_name: connectionName, sql: selectStr, schema},
+          connection.dialectName
+        ) as unknown as Record<string, unknown>;
+      },
+    },
+  });
+}
 
 async function fetchNeeds(
   needs: Malloy.CompilerNeeds | undefined,
@@ -137,6 +221,7 @@ export async function compileModel(
   fetchers: CompilerNeedFetch<InfoConnection>
 ): Promise<Malloy.CompileModelResponse> {
   const timer = new Timer('compile_model');
+  await driveAgainstFetchers(request, fetchers);
   const state = Core.newCompileModelState(request);
 
   while (true) {
