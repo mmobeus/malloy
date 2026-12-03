@@ -91,6 +91,7 @@ import type * as Malloy from '@malloydata/malloy-interfaces';
 import type {CompileQueryCallback} from './sql_compiled';
 import {getCompiledSQL, persistedTableFor} from './sql_compiled';
 import * as answerRecorder from './answer-recorder';
+import * as graphCheck from './graph-check';
 import {MalloyCompileError} from './malloy_compile_error';
 import {nestStrategy} from './nest-capability';
 
@@ -3234,6 +3235,12 @@ export class QueryQuery extends QueryField {
       'post',
       this.parent.structDef
     );
+    graphCheck.check(
+      this.parent.structDef,
+      this.fieldDef,
+      this.rootResult,
+      'post'
+    );
 
     this.rootResult.isComplexQuery ||= this.maxDepth > 0 || r.isComplex;
     // A complex query needs the group-set fan-out unless it has just one group
@@ -3261,6 +3268,12 @@ export class QueryQuery extends QueryField {
       this.rootResult,
       'pre',
       this.parent.structDef
+    );
+    graphCheck.check(
+      this.parent.structDef,
+      this.fieldDef,
+      this.rootResult,
+      'pre'
     );
     let lastStageName = this.generateSQL(stageWriter);
     let outputStruct = this.getResultStructDef();
