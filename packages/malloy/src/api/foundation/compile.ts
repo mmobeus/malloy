@@ -4,6 +4,7 @@
  */
 
 import type {LogMessage} from '../../lang';
+import * as queryRecorder from '../../model/query-recorder';
 import {MalloyTranslator} from '../../lang';
 import type {
   Connection,
@@ -390,6 +391,19 @@ export class Malloy {
             invalidationKeys,
           });
           for (const m of translator.newlyTranslatedDependencies()) {
+            // --- fork-only: the corpus recorder's TERMINAL-MODEL stash.
+            //
+            // **An IMPORTED module never becomes a `Model`**, so the
+            // constructor hook below cannot see it: over `join.spec.ts`'s
+            // *cross-model import with sql interpolation*, `noteModel` fires
+            // only for the importing url, never for the imported one.
+            // `terminalOr`'s docstring says *"an `import` builds a `Model` for
+            // the imported file too"*, and on this path that is false.
+            //
+            // These dependencies ARE completed translations — the line below
+            // caches them as such — so this is the same guarantee the `Model`
+            // constructor gives, for the models that never get one.
+            queryRecorder.noteModel(m.modelDef);
             await cacheManager?.setCachedModelDef(m.url, {
               modelDef: m.modelDef,
               invalidationKeys,

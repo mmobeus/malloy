@@ -522,6 +522,7 @@ export class PostgresConnection
           = (e.object_catalog, e.object_schema, e.object_name, e.object_type, e.collection_type_identifier))
         WHERE table_name = $1
           AND table_schema = $2
+        ORDER BY c.ordinal_position
     `;
 
     try {

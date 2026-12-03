@@ -15,8 +15,14 @@ import type {
   DocumentRange,
   VirtualMap,
 } from '../model/malloy_types';
-import {mkSafeRecord} from '../model/malloy_types';
+import {isSourceDef, mkSafeRecord} from '../model/malloy_types';
 import {dependencyURLs, mkModelDef, mkModelID} from '../model/utils';
+// fork-only, see model/source-texts.ts
+import {noteSources, noteSchemas, noteExtendBase} from '../model/source-texts';
+import type {LiveInputs} from '../model/live-inputs';
+import {importsCompileOverBase} from '../model/live-inputs';
+// fork-only, see model/diag-recorder.ts
+import {recordTranslation} from '../model/diag-recorder';
 import {getModelAnnotations} from '../model/annotation_utils';
 import * as ast from './ast';
 import {MalloyToAST} from './malloy-to-ast';
@@ -29,7 +35,7 @@ import type {
 import {BaseMessageLogger, makeLogMessage} from './parse-log';
 import type {FindReferencesData} from './parse-tree-walkers/find-external-references';
 import {findReferences} from './parse-tree-walkers/find-external-references';
-import {getDialect} from '../dialect';
+import {getDialect, getDialects} from '../dialect';
 import type {ZoneData} from './zone';
 import {Zone} from './zone';
 import {walkForDocumentSymbols} from './parse-tree-walkers/document-symbol-walker';
@@ -642,6 +648,13 @@ class TranslateStep implements TranslationStep {
     if (that.grammarRule === 'malloyDocument') {
       if (astResponse.ast instanceof ast.Document) {
         const doc = astResponse.ast;
+        // **fork-only.** The one place that knows this compile has an extend
+        // base and which model it is: by the time `closureOf()` runs it has a
+        // FLAT dependency order, and position cannot tell `import₀` from an
+        // ordinary first import. Recorded as an EDGE, because a url can be an
+        // extend base in one compile and an import in the next -- see
+        // `noteExtendBase`. Inert unless a corpus is recording.
+        noteExtendBase(that.sourceURL, extendingModel?.modelID);
         doc.initModelDef(extendingModel);
         const translateModelTimer = new Timer('compile_malloy');
         const docCompile = doc.compile();
@@ -686,6 +699,377 @@ class TranslateStep implements TranslationStep {
     }
     return {...this.response, timingInfo: stepTimer.stop()};
   }
+}
+
+/**
+ * **The shim's inputs for one translation — fork-only.** What
+ * `astSubstitute` is handed at the end of the need loop, built from the
+ * translator's own zones and never by I/O. One function because TWO callers
+ * need the same object: the substitution site, and the diagnostics recorder
+ * (`model/diag-recorder.ts`), which records it for every FINAL translation —
+ * including the rejected ones the substitution site never reaches — so a
+ * replay can call the crate exactly as the shim would.
+ */
+/** fork-only: `{tableErrors}` when the schema zone holds an errored fetch, else `{}`. */
+function tableErrorsOf(z: Zone<unknown>): {
+  tableErrors?: Record<string, string>;
+} {
+  const out: Record<string, string> = {};
+  for (const [k, e] of z.zone.entries()) {
+    if (e.status === 'error') out[k] = e.message;
+  }
+  return Object.keys(out).length > 0 ? {tableErrors: out} : {};
+}
+
+/**
+ * fork-only: `{tableAliases}` when a present table's def names another connection than its
+ * zone key does, else `{}`.
+ */
+function tableAliasesOf(z: Zone<unknown>): Pick<LiveInputs, 'tableAliases'> {
+  const out: NonNullable<LiveInputs['tableAliases']> = [];
+  for (const [k, e] of z.zone.entries()) {
+    if (e.status !== 'present') continue;
+    const def = e.value as {connection?: unknown; tablePath?: unknown};
+    if (typeof def.connection !== 'string') continue;
+    if (typeof def.tablePath !== 'string') continue;
+    // The key is `constructTableKey`'s, `connection:path`.
+    const tail = `:${def.tablePath}`;
+    const cut = k.endsWith(tail) ? k.length - tail.length : k.indexOf(':');
+    if (cut < 0) continue;
+    const connection = k.slice(0, cut);
+    if (connection === def.connection) continue;
+    out.push({
+      connection,
+      path: k.slice(cut + 1),
+      answeredBy: def.connection,
+      tablePath: def.tablePath,
+    });
+  }
+  return out.length > 0 ? {tableAliases: out} : {};
+}
+
+/** fork-only: `{sqlErrors}` when the sql zone holds an errored fetch, else `{}`. */
+function sqlErrorsOf(z: Zone<unknown>): {sqlErrors?: Record<string, string>} {
+  const out: Record<string, string> = {};
+  for (const [k, e] of z.zone.entries()) {
+    if (e.status === 'error') out[k] = e.message;
+  }
+  return Object.keys(out).length > 0 ? {sqlErrors: out} : {};
+}
+
+/** `virtualMap` as JSON carries it: `{connection: {virtualName: tablePath}}`. */
+function virtualMapObject(
+  map: VirtualMap
+): Record<string, Record<string, string>> {
+  const out: Record<string, Record<string, string>> = mkSafeRecord();
+  for (const [conn, inner] of map) {
+    out[conn] = Object.fromEntries(inner);
+  }
+  return out;
+}
+
+// fork-only: `getDependencyTree()`, ending at a url already on the path. A
+// document whose parse failed can hold an import of its own url, and the
+// translator's walk recurses on it without end; it never walks it, as the
+// error ends the translation first, but the recorders read every translation.
+// The url that closes the loop is a leaf.
+function dependencyTreeOf(
+  t: MalloyTranslation,
+  onPath: ReadonlySet<string> = new Set()
+): DependencyTree {
+  const pretranslated = t.root.pretranslatedModel(t.sourceURL);
+  if (pretranslated !== undefined) {
+    return pretranslated.dependencies;
+  }
+  const path = new Set(onPath).add(t.sourceURL);
+  const tree: DependencyTree = {};
+  for (const imported of t.importedTranslators()) {
+    tree[imported.sourceURL] = path.has(imported.sourceURL)
+      ? {}
+      : dependencyTreeOf(imported, path);
+  }
+  return tree;
+}
+
+// fork-only: the text the host supplied for a url; none for a model it
+// translated earlier, which the import zone holds beside the texts.
+function importedText(code: ImportedCode | undefined): string | undefined {
+  return code?.kind === 'text' ? code.text : undefined;
+}
+
+function liveInputsOf(
+  that: MalloyTranslation,
+  extendingModel: ModelDef | undefined
+): LiveInputs {
+  const present = <T>(z: Zone<T>): T[] => {
+    const out: T[] = [];
+    for (const e of z.zone.values()) {
+      if (e.status === 'present') out.push(e.value);
+    }
+    return out;
+  };
+  const siblings: Record<string, string> = {};
+  for (const [k, e] of that.root.importZone.zone.entries()) {
+    const text = e.status === 'present' ? importedText(e.value) : undefined;
+    if (text !== undefined) siblings[k] = text;
+  }
+  // Keyed by connection name, user text: a plain `{}` would turn a connection
+  // named `__proto__` into a prototype and drop it from the inputs.
+  const dialects: Record<string, string> = mkSafeRecord<string>();
+  for (const [k, e] of that.root.connectionDialectZone.zone.entries()) {
+    if (e.status === 'present') dialects[k] = e.value;
+  }
+  // **The compile closure, DEPENDENCY-FIRST, with texts** — what
+  // `modelAnnotations` is recorded per member of. The translator
+  // already owns this: `getDependencyTree()` is the same structure it
+  // uses forty lines below to fill `modelDef.dependencies` (read here through
+  // `dependencyTreeOf`, which ends a loop), and
+  // `importZone` holds each member's text. A post-order walk puts a
+  // dependency before whatever imports it; this model goes LAST.
+  // **Each member carries its own `inheritsFrom`.**
+  // Upstream's `documentInheritsFrom` is the extend base first
+  // (`initModelDef`), then each `import` in order; an imported file is
+  // compiled against the same base, so its entry inherits the base and
+  // its own imports. The base itself is NOT a member: its annotations
+  // are contributed as a MAP (`contributeModelAnnotations`), which
+  // rides `extendingAnnotations` — the base's text is not recoverable
+  // when base and model share a url, which the langtest harness does
+  // on core models.
+  const baseUrl = extendingModel?.modelID;
+  const closure: {
+    url: string;
+    text: string;
+    inheritsFrom?: string[];
+  }[] = [];
+  const seenDep = new Set<string>();
+  const walkDeps = (tree: Record<string, unknown>): void => {
+    for (const [url, kids] of Object.entries(tree ?? {})) {
+      if (seenDep.has(url)) continue;
+      seenDep.add(url);
+      const kidTree = (kids ?? {}) as Record<string, unknown>;
+      walkDeps(kidTree);
+      const text = importedText(that.root.importZone.get(url));
+      if (typeof text === 'string') {
+        const edges = [
+          ...(typeof baseUrl === 'string' && baseUrl !== url ? [baseUrl] : []),
+          ...Object.keys(kidTree),
+        ];
+        closure.push({url, text, inheritsFrom: edges});
+      }
+    }
+  };
+  const depTree = dependencyTreeOf(that) as unknown as Record<string, unknown>;
+  walkDeps(depTree);
+  const ownText = importedText(that.root.importZone.get(that.sourceURL));
+  if (typeof ownText === 'string') {
+    closure.push({
+      url: that.sourceURL,
+      text: ownText,
+      inheritsFrom: [
+        ...(typeof baseUrl === 'string' ? [baseUrl] : []),
+        ...Object.keys(depTree ?? {}),
+      ],
+    });
+  }
+  // **THE IMPORTS THE TRANSLATOR HAS ALREADY COMPILED, AS MODELS.**
+  // `importZone` holds an import's TEXT, or in its place the model a
+  // MODEL-CACHE hit supplied without the file ever being read, so on
+  // `model_caching.spec.ts:13`'s third compile `siblings` and the `closure`
+  // above are empty for `b.malloy` and the crate would ask for a text nobody has.
+  //
+  // Upstream's import statement never reads a text: `import-statement.ts:107`
+  // is `trans.importModelDef(this.fullURL)` and it uses `contents` and
+  // `exports`. This offers the seam the same two keys, under the RESOLVED url —
+  // the shim resolves an asked path onto it with the same three steps it uses
+  // for a sibling text.
+  const importedModels: Record<
+    string,
+    {contents: unknown; exports: unknown; dependencies?: unknown}
+  > = {};
+  const walkModels = (tree: Record<string, unknown>): void => {
+    for (const [url, kids] of Object.entries(tree ?? {})) {
+      if (importedModels[url] !== undefined) continue;
+      const md = that.importModelDef(url);
+      if (md)
+        importedModels[url] = {
+          contents: md.contents,
+          exports: md.exports,
+          dependencies: md.dependencies,
+        };
+      walkModels((kids ?? {}) as Record<string, unknown>);
+    }
+  };
+  walkModels(depTree);
+
+  const live: LiveInputs = {
+    sourceURL: that.sourceURL,
+    src: importedText(that.root.importZone.get(that.sourceURL)),
+    isRoot: that.root === that,
+    importedModels,
+    tableDefs: present(that.root.schemaZone),
+    // fork-only: the errored fetches and their messages.
+    // **Present ONLY when a fetch errored** — the diagnostics recorder keys a case on these
+    // inputs, and an always-present `{}` would re-key every recorded langtest case.
+    ...tableErrorsOf(that.root.schemaZone),
+    ...tableAliasesOf(that.root.schemaZone),
+    sqlDefs: present(that.root.sqlQueryZone),
+    // fork-only: the errored sql fetches, present only when one errored.
+    ...sqlErrorsOf(that.root.sqlQueryZone),
+    dialects,
+    siblings,
+    extending: extendingModel?.contents,
+    // **The base's OWN exports.** `initModelDef` marks an
+    // inherited entry exported iff the base exported it, so without
+    // this list the crate cannot tell the two apart and keeps every
+    // inherited name. It matters on `malloy-core`, whose langtest
+    // prelude exports none of its entries, and not on duckdb, whose
+    // base exports them.
+    extendingExports: extendingModel?.exports,
+    extendingAnnotations: extendingModel?.modelAnnotations,
+    // The base's givens map: `initModelDef` seeds the document's givens
+    // from it, and a `$G` read over a base finds its given there.
+    extendingGivens: extendingModel?.givens,
+    // **An imported file compiles over no base**: a
+    // `MalloyImportTranslator` translates with no extending model. The langtests'
+    // root compiles its children over its own base and marks itself; for it, and
+    // with no base or no import, the key is absent and the inputs unchanged.
+    ...(extendingModel !== undefined &&
+    Object.keys(depTree ?? {}).length > 0 &&
+    !importsCompileOverBase(that.root)
+      ? {importsAlone: true}
+      : {}),
+    // **The base's sources that carry a `sourceID`.**
+    // `initModelDef` seeds the base through `setEntry`, which
+    // registers a source iff `entry.sourceID`; the crate emits no
+    // `sourceID`, so it is told them. NOT the base's registry
+    // keys: a harness-built base can list `root` in its registry
+    // while `root`'s entry carries no id, and upstream registers
+    // by the entry.
+    // **The IDS, not the names:** an inherited
+    // source keeps the base's `name@url`, and the crate keys its
+    // registry entry by exactly that — a name alone would key
+    // `flights@<this model's url>` against upstream's
+    // `flights@file://test.malloy`.
+    extendingRegistry: extendingModel?.contents
+      ? Object.entries(extendingModel.contents)
+          .filter(([, e]) => isSourceDef(e) && 'sourceID' in e && e.sourceID)
+          .map(([, e]) => (e as {sourceID: string}).sourceID)
+      : undefined,
+    closure,
+    // **The translator's OPTIONS.** Not in
+    // the text: the constructor's `restrictedMode`, every `##!` source in
+    // effect for this translation (`compilerFlagSrc`, which TestTranslator's
+    // `compilerFlags` option seeds), and the base every `import` resolves
+    // against.
+    options: {
+      restrictedMode: that.root.restrictedMode,
+      compilerFlags: [...that.compilerFlagSrc],
+      // **Which registered dialects are EXPERIMENTAL.** The gate
+      // upstream applies is `getDialect(n).isExperimental()`, a property of the
+      // HOST's registry (a test harness accepts the dialect under test), so no
+      // amount of text tells the crate. `getDialects()` is the registry's own
+      // enumeration.
+      experimentalDialects: getDialects()
+        .filter(d => d.isExperimental())
+        .map(d => d.name),
+      ...(that.importBaseURL ? {importBaseURL: that.importBaseURL} : {}),
+      // **The virtual map the translator compiles under**: a query written into a SQL string
+      // over a virtual source takes its table from it, so the schema request's text depends on
+      // it; the Map-of-Maps as `{connection: {name: tablePath}}`.
+      ...(that.root.virtualMap
+        ? {virtualMap: virtualMapObject(that.root.virtualMap)}
+        : {}),
+      // **The grammar rule the text was parsed as**, when it is not a
+      // document — `BetaExpression` parses fragments under `debugExpr`, and
+      // `null` is a syntax error as a document and fine as an expression.
+      ...(that.grammarRule !== 'malloyDocument'
+        ? {rootRule: that.grammarRule}
+        : {}),
+    },
+    // **The base's URL, even when its TEXT is not here.** The shim
+    // keeps every text this seam has been handed and recovers the
+    // base from that — see `textByUrl`. `mkModelID(url)` returns the
+    // url itself, so this is the base's real url.
+    baseUrl: typeof baseUrl === 'string' ? baseUrl : undefined,
+    // **DID UPSTREAM ITSELF REJECT THIS MODEL?**
+    //
+    // `malloy-core` is a TRANSLATOR suite and much of it asserts that
+    // bad input produces the right ERROR. When the crate refuses such
+    // a model it is AGREEING with upstream, and STRICT must not throw
+    // on it — that would score agreement as failure.
+    //
+    // A model reaches this branch having produced a `modelDef`, and
+    // `hasErrors()` can STILL be true: the check forty lines below
+    // turns exactly that into a fatal response. So this is read here
+    // rather than inferred from the branch.
+    upstreamErrored: that.root.logger.hasErrors(),
+    // **The errors themselves, not only the bit.** An
+    // agreement is a refusal on a model upstream ALSO rejected, and
+    // `hasErrors()` on the root logger alone cannot show WHAT
+    // upstream rejected.
+    upstreamLog: that.root.logger
+      .getLog()
+      .filter(m => m.severity === 'error')
+      .map(m => ({
+        code: m.code,
+        message: m.message,
+        url: m.at?.url,
+        line: m.at?.range?.start?.line,
+      })),
+    probe: {
+      baseUrl: typeof baseUrl === 'string' ? baseUrl : null,
+      baseTextFound:
+        typeof baseUrl === 'string' &&
+        importedText(that.root.importZone.get(baseUrl)) !== undefined,
+      closureLen: closure.length,
+    },
+  };
+  // **The root translator, NON-ENUMERABLE.** The seam reads it to tell a
+  // declared fixture/caller root; the diag-recorder serialises this whole
+  // object with JSON.stringify, and an enumerable translator on it would
+  // throw `Converting circular structure to JSON` on every model, so
+  // nothing would be written.
+  Object.defineProperty(live, 'rootObject', {
+    value: that.root,
+    enumerable: false,
+  });
+  return live;
+}
+
+/**
+ * **What the HOST told this translator beyond the shim's inputs — fork-only,
+ * for the diagnostics recorder.** A fetch that FAILED is an error entry in a
+ * zone, and `import-error`'s message is built from it; a pretranslated model
+ * stands in for an import's text. Both change `problems`, and neither is in
+ * `LiveInputs`: one text, `import "child"`, can fail in one test and be
+ * pretranslated in another.
+ */
+function hostInputsOf(that: MalloyTranslator): {
+  errors: Record<string, Record<string, string>>;
+  pretranslated: Record<string, unknown>;
+} {
+  const errorsOf = <T>(z: Zone<T>): Record<string, string> => {
+    const out: Record<string, string> = {};
+    for (const [k, e] of z.zone.entries()) {
+      if (e.status === 'error') out[k] = e.message;
+    }
+    return out;
+  };
+  return {
+    errors: {
+      urls: errorsOf(that.importZone),
+      tables: errorsOf(that.schemaZone),
+      compileSQL: errorsOf(that.sqlQueryZone),
+      connectionDialects: errorsOf(that.connectionDialectZone),
+    },
+    pretranslated: Object.fromEntries(
+      [...that.importZone.zone.entries()].flatMap(([url, e]) =>
+        e.status === 'present' && e.value.kind === 'model'
+          ? [[url, e.value.modelDef]]
+          : []
+      )
+    ),
+  };
 }
 
 export abstract class MalloyTranslation {
@@ -1054,6 +1438,18 @@ export class MalloyTranslator extends MalloyTranslation {
   }
 
   update(dd: ParseUpdate): void {
+    // **Fork-only, and this is the ONE funnel.** The constructor pushes the
+    // root model's `{urls: {[url]: source}}` preload through here, and
+    // `api/foundation/compile.ts` pushes every resolved IMPORT through here
+    // too — so one call sees both, where hooking the constructor would see
+    // only the first. No-op unless a corpus is being recorded.
+    noteSources(dd.urls);
+    // **The same funnel, for the ANSWERS.** `dd.tables` and `dd.compileSQL`
+    // carry every schema the compiler is told, whoever produced it — a
+    // connection's `fetchSchemaForTables` / `fetchSchemaForSQLStruct` via
+    // `api/foundation/compile.ts`, or a spec's hand-written `compiler_needs`
+    // with no connection at all. See `noteSchemas`.
+    noteSchemas(dd.tables, dd.compileSQL);
     this.schemaZone.updateFrom(dd.tables, dd.errors?.tables);
     const imported: ZoneData<ImportedCode> = {};
     for (const [url, text] of Object.entries(dd.urls ?? {})) {
@@ -1189,7 +1585,21 @@ export class MalloyTranslator extends MalloyTranslation {
 
   translate(extendingModel?: ModelDef): TranslateResponse {
     this.lockZonesIfRestricted();
-    return super.translate(extendingModel);
+    const response = super.translate(extendingModel);
+    // **Fork-only: the one place every final `problems` list exists** —
+    // a rejected model never reaches `compileQuery`, where the query recorder
+    // sits. No-op unless a diagnostics corpus is being recorded.
+    recordTranslation(
+      this,
+      this.sourceURL,
+      importedText(this.importZone.get(this.sourceURL)),
+      response.final === true,
+      'modelDef' in response && response.modelDef !== undefined,
+      this.problems(),
+      () => liveInputsOf(this, extendingModel),
+      () => hostInputsOf(this)
+    );
+    return response;
   }
 
   logError<T extends MessageCode>(
