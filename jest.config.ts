@@ -30,6 +30,7 @@ const transformIgnoreModules = ['@motherduck/wasm-client'].join('|');
 const forkOnlySpecs = [
   'packages/malloy/src/model/answer-recorder.spec.ts',
   'packages/malloy/src/model/provenance.spec.ts',
+  'packages/malloy/src/model/ast-substitute.spec.ts',
 ];
 
 const defaultConfig: Config = {
