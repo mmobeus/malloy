@@ -4,6 +4,8 @@
  */
 
 import * as Malloy from '@malloydata/malloy-interfaces';
+// fork-only — the corpus recorder's terminal-model hook; see `_statedCompileModel`.
+import * as queryRecorder from '../model/query-recorder';
 import {v4 as uuidv4} from 'uuid';
 import type {LogMessage} from '../lang';
 import {MalloyTranslator} from '../lang';
@@ -439,6 +441,15 @@ export function _statedCompileModel(state: CompileModelState): CompileResponse {
     state.done = true;
     const timingInfo = timer.stop();
     if (result.modelDef) {
+      // --- fork-only: the corpus recorder's terminal-model hook.
+      //
+      // **The stateless API builds no `Model`**, so the constructor hook does
+      // not fire here — and `stateless.spec.ts`'s turducken case is one record
+      // written mid-compile with nothing after it. `result.final` with a
+      // `modelDef` IS translation complete, which is the same moment the
+      // `Model` constructor represents on the other path. Returns immediately
+      // unless `MALLOY_QUERY_CORPUS` is set.
+      queryRecorder.noteModel(result.modelDef);
       const model = modelDefToModelInfo(result.modelDef);
       return {
         model,

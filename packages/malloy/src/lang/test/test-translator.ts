@@ -54,6 +54,8 @@ import type {
 import type {EventStream} from '../../runtime_types';
 import {sqlKey} from '../../model/sql_block';
 import {mkModelDef} from '../../model/utils';
+// fork-only
+import {noteImportsOverBase} from '../../model/live-inputs';
 
 export function pretty(thing: unknown): string {
   return inspect(thing, {breakLength: 100, depth: Infinity});
@@ -535,6 +537,9 @@ export class TestTranslator extends MalloyTranslator {
     );
     this.grammarRule = options.rootRule ?? 'malloyDocument';
     this.update({urls: {[testURI]: testSrc}});
+    // fork-only: this root's imported files compile over its `internalModel`
+    // (`TestImportTranslator`), which the recorders note in the live inputs.
+    noteImportsOverBase(this);
     if (options.internalModel !== undefined) {
       this.internalModel = options.internalModel;
     }

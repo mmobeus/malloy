@@ -91,6 +91,7 @@ import {
 import type * as Malloy from '@malloydata/malloy-interfaces';
 import type {CompileQueryCallback} from './sql_compiled';
 import {getCompiledSQL, persistedTableFor} from './sql_compiled';
+import * as answerRecorder from './answer-recorder';
 import {MalloyCompileError} from './malloy_compile_error';
 import {nestStrategy} from './nest-capability';
 
@@ -3268,6 +3269,19 @@ export class QueryQuery extends QueryField {
     this.maxGroupSet = r.nextGroupSetNumber - 1;
 
     this.rootResult.assignFieldsToGroups();
+    // --- fork-only: the second capture point (see answer-recorder.ts).
+    // Group assignment happens here rather than in prepare(), so the 'pre'
+    // point below reads groupSet/depth/childGroups at their defaults — they
+    // would be constant across the whole corpus without this point.
+    // It is also the only point that sees stages 2..n of a pipeline, which
+    // reach generateSQL directly. Before any emission, so allFields is still
+    // exactly what prepare() left.
+    answerRecorder.record(
+      this.fieldDef,
+      this.rootResult,
+      'post',
+      this.parent.structDef
+    );
 
     this.rootResult.isComplexQuery ||= this.maxDepth > 0 || r.isComplex;
     // A complex query needs the group-set fan-out unless it has just one group
@@ -3285,6 +3299,17 @@ export class QueryQuery extends QueryField {
   } {
     this.parent.maybeEmitParameterizedSourceUsage();
     this.prepare(stageWriter);
+    // --- fork-only: the first capture point (see answer-recorder.ts).
+    // Inert unless MALLOY_ANSWER_CORPUS is set. After prepare(), which builds
+    // rootResult. This point exists for the subclasses that override
+    // generateSQL and so never reach the 'post' point at all — index and raw
+    // queries, which genuinely never compute groups.
+    answerRecorder.record(
+      this.fieldDef,
+      this.rootResult,
+      'pre',
+      this.parent.structDef
+    );
     let lastStageName = this.generateSQL(stageWriter);
     let outputStruct = this.getResultStructDef();
     const pipeline = [...this.fieldDef.pipeline];
