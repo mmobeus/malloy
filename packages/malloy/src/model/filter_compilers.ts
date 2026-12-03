@@ -35,6 +35,14 @@ import type {
 } from './malloy_types';
 import {isTemporalType, mkTemporal} from './malloy_types';
 import {DateTime as LuxonDateTime} from 'luxon';
+import {
+  coreFault,
+  countFilterCall,
+  dialectDisagreements,
+  rustClaimsDialect,
+  rustCoreMode,
+  rustSqlCore,
+} from './rust-core';
 
 function escapeForLike(v: string) {
   return v.replace(/([%_\\])/g, '\\$1');
@@ -68,6 +76,62 @@ function noneToSQL(not: boolean | undefined, d: Dialect): string {
   return d.sqlBoolean(not === true);
 }
 
+
+/**
+ * The nullary dialect members a host can resolve for the Rust.
+ *
+ * Only these can travel: they take no arguments, so the host can evaluate them
+ * and hand over the answer. Everything else is called mid-walk with expressions
+ * the Rust builds — which is what `dialectDisagreements` exists to detect.
+ *
+ * Not a nicety. Upstream's own suite pins "now" by mocking `sqlNowExpr` on this
+ * very object, and without forwarding it those tests fail against SQL that is
+ * otherwise byte-identical.
+ */
+function hostDialectValues(d: Dialect): {nowExpr: string; hasModOperator: boolean} {
+  return {nowExpr: d.sqlNowExpr(), hasModOperator: d.hasModOperator};
+}
+
+/**
+ * The TypeScript compiler, reachable without going through the Rust dispatch.
+ *
+ * Extracted so `dialectDisagreements` can ask "what would the host's own
+ * dialect produce for this clause?" without recursing back into the shim.
+ */
+function typeScriptCompile(
+  t: string,
+  c: FilterExpression | null,
+  x: string,
+  d: Dialect,
+  qi: QueryInfo = {}
+): string {
+  if (c === null) {
+    return d.sqlBoolean(true);
+  }
+  // `none` is the always-false filter (companion to the empty/`null` filter,
+  // which is always-true above). It compiles to a constant independent of
+  // column type/value, so it is handled here before type dispatch — this is
+  // also the primary path for boolean, whose compiler has no switch and
+  // would otherwise route `none` through the null/false truth-table.
+  if (c.operator === 'none') {
+    return noneToSQL(c.not, d);
+  }
+  if (t === 'string' && isStringFilter(c)) {
+    return FilterCompilers.stringCompile(c, x, d);
+  } else if (t === 'number' && isNumberFilter(c)) {
+    return FilterCompilers.numberCompile(c, x, d);
+  } else if (t === 'boolean' && isBooleanFilter(c)) {
+    return FilterCompilers.booleanCompile(c, x, d);
+  } else if (isTemporalType(t) && isTemporalFilter(c)) {
+    return FilterCompilers.temporalCompile(c, x, d, t, qi);
+  }
+  throw new Error('INTERNAL ERROR: No filter compiler for ' + t);
+}
+
+/**
+ * The TypeScript implementation. This is what runs unless the experimental Rust
+ * core is explicitly enabled — see ./rust-core.ts and RUST-PORT-NOTICE.md.
+ */
 export const FilterCompilers = {
   compile(
     t: string,
@@ -76,27 +140,65 @@ export const FilterCompilers = {
     d: Dialect,
     qi: QueryInfo = {}
   ) {
-    if (c === null) {
-      return d.sqlBoolean(true);
+    // --- experimental Rust core (fork only) -----------------------------
+    //
+    // Routed here, at the single entry point, rather than inside each per-type
+    // compiler: the recursive cases call `stringCompile`/`numberCompile`
+    // directly, so dispatching deeper would send *sub*-clauses across the
+    // boundary one at a time and change the output for a nested `none`.
+    //
+    // Claimed dialects only, checked by name. Every other dialect stays on
+    // TypeScript, because a dialect the port cannot adjudicate against a
+    // recorded corpus is one whose SQL nothing here can vouch for.
+    const rust = rustSqlCore();
+    // **Every branch below is counted**, as `query-substitute.ts` counts its
+    // own, so the seam's reach is measured on every run rather than assumed.
+    if (!rust) countFilterCall('notAsked');
+    else if (!rustClaimsDialect(d.name)) countFilterCall('notClaimed');
+    // A claimed dialect is used only if this host's *instance* behaves like the
+    // one the Rust implements. `registerDialect` is public API and a subclass
+    // can override members the shim cannot forward, in which case the Rust
+    // would emit the stock dialect's SQL — silently. See `dialectDisagreements`.
+    if (
+      rust &&
+      rustClaimsDialect(d.name) &&
+      dialectDisagreements(d, rust, typeScriptCompile, hostDialectValues).length === 0
+    ) {
+      // Forward the dialect values the HOST resolved. Only nullary members can
+      // travel: `sqlNowExpr()` and `hasModOperator` take no arguments, so they
+      // can be evaluated here, whereas `sqlTruncAndOffset` is called mid-walk
+      // with expressions the Rust builds.
+      //
+      // This is not a convenience. Upstream's own suite pins "now" by mocking
+      // `sqlNowExpr` on this very object, and without forwarding it those tests
+      // fail against SQL that is otherwise byte-identical.
+      countFilterCall('served');
+      // Fault injection — see `coreFault`. Unset in every real run.
+      const fault = coreFault();
+      if (fault === 'throw') {
+        throw new Error('MALLOY_RUST_CORE_FAULT=throw: forced seam refusal');
+      }
+      const answer = rust.compileFilterSql(
+        t,
+        JSON.stringify(c ?? null),
+        x,
+        JSON.stringify(qi ?? {}),
+        JSON.stringify(hostDialectValues(d)),
+        rustCoreMode(),
+        // **The dialect, not just permission to use one.** Claiming a dialect
+        // here while the core assumes another would produce valid-looking SQL
+        // for the wrong database.
+        d.name
+      );
+      return fault === 'corrupt' ? `(${answer}) AND 1=0` : answer;
     }
-    // `none` is the always-false filter (companion to the empty/`null` filter,
-    // which is always-true above). It compiles to a constant independent of
-    // column type/value, so it is handled here before type dispatch — this is
-    // also the primary path for boolean, whose compiler has no switch and
-    // would otherwise route `none` through the null/false truth-table.
-    if (c.operator === 'none') {
-      return noneToSQL(c.not, d);
-    }
-    if (t === 'string' && isStringFilter(c)) {
-      return FilterCompilers.stringCompile(c, x, d);
-    } else if (t === 'number' && isNumberFilter(c)) {
-      return FilterCompilers.numberCompile(c, x, d);
-    } else if (t === 'boolean' && isBooleanFilter(c)) {
-      return FilterCompilers.booleanCompile(c, x, d);
-    } else if (isTemporalType(t) && isTemporalFilter(c)) {
-      return FilterCompilers.temporalCompile(c, x, d, t, qi);
-    }
-    throw new Error('INTERNAL ERROR: No filter compiler for ' + t);
+    // --------------------------------------------------------------------
+    // Reaching here with a CLAIMED dialect means the host instance disagreed,
+    // so the Rust was bypassed rather than never asked. Under STRICT that has
+    // already thrown; without it, this is the count that says so.
+    if (rust && rustClaimsDialect(d.name)) countFilterCall('bypassed');
+
+    return typeScriptCompile(t, c, x, d, qi);
   },
   numberCompile(nc: NumberFilter, x: string, d: Dialect): string {
     switch (nc.operator) {

@@ -12,8 +12,13 @@ import type {
 import {isTemporalFilter} from './filter_interface';
 import {parse as peggyTemporalParser} from './lib/ftemporal_parser';
 import {run_parser} from './peggy_parse';
+import {rustFilterCore} from './rust-core';
 
-export const TemporalFilterExpression = {
+/**
+ * The TypeScript implementation. This is what runs unless the experimental Rust
+ * core is explicitly enabled — see ./rust-core.ts and RUST-PORT-NOTICE.md.
+ */
+const typescriptImpl = {
   parse(src: string): FilterParserResponse<TemporalFilter> {
     if (src.match(/^\s*$/)) {
       return {parsed: null, log: []};
@@ -107,3 +112,23 @@ function momentToStr(m: Moment): string {
       return `${durStr(m)} from now`;
   }
 }
+
+export const TemporalFilterExpression = {
+  parse(src: string): FilterParserResponse<TemporalFilter> {
+    const rust = rustFilterCore();
+    if (rust) {
+      return JSON.parse(
+        rust.parseTemporal(src)
+      ) as FilterParserResponse<TemporalFilter>;
+    }
+    return typescriptImpl.parse(src);
+  },
+
+  unparse(tc: TemporalFilter | null): string {
+    const rust = rustFilterCore();
+    if (rust) {
+      return rust.unparseTemporal(JSON.stringify(tc ?? null));
+    }
+    return typescriptImpl.unparse(tc);
+  },
+};

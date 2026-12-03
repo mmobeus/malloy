@@ -37,13 +37,18 @@ import type {SQLSchemaRequest} from '../model';
 import {Tag} from '@malloydata/malloy-tag';
 import {DEFAULT_LOG_RANGE, mapLogs, nodeToLiteralValue} from './util';
 import {Timer} from '../timing';
+// fork-only: the caller of this stateless API holds the need loop
+import {driveEnabled, noteCallerDriven} from '../model/ast-substitute';
 
 // TODO find where this should go...
 function tableKey(connectionName: string, tablePath: string): string {
   return `${connectionName}:${tablePath}`;
 }
 
-function makeSQLSourceDef(sql: Malloy.SQLQuery, dialect: string): SQLSourceDef {
+export function makeSQLSourceDef(
+  sql: Malloy.SQLQuery,
+  dialect: string
+): SQLSourceDef {
   return {
     type: 'sql_select',
     selectStr: sql.sql,
@@ -54,7 +59,7 @@ function makeSQLSourceDef(sql: Malloy.SQLQuery, dialect: string): SQLSourceDef {
   };
 }
 
-function makeTableSourceDef(
+export function makeTableSourceDef(
   table: Malloy.SQLTable,
   dialect: string
 ): TableSourceDef {
@@ -333,6 +338,9 @@ function _newCompileModelState(
 ): CompileModelState {
   parseUpdate ??= compilerNeedsToUpdate(compilerNeeds);
   const translator = new MalloyTranslator(modelURL, null, parseUpdate);
+  // Under MALLOY_RUST_AST_DRIVE the seam must know this root's loop is the
+  // caller's; `asynchronous.ts` drives the ones it has fetchers for first.
+  if (driveEnabled()) noteCallerDriven(translator);
   const hasSource =
     (compilerNeeds?.files?.some(f => f.url === modelURL) ?? false) ||
     (compilerNeeds?.translations?.some(t => t.url === modelURL) ?? false);

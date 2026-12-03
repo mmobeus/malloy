@@ -7,8 +7,13 @@ import type {FilterParserResponse, NumberFilter} from './filter_interface';
 import {isNumberFilter} from './filter_interface';
 import {parse as peggyNumberParser} from './lib/fexpr_number_parser';
 import {run_parser} from './peggy_parse';
+import {rustFilterCore} from './rust-core';
 
-export const NumberFilterExpression = {
+/**
+ * The TypeScript implementation. This is what runs unless the experimental Rust
+ * core is explicitly enabled — see ./rust-core.ts and RUST-PORT-NOTICE.md.
+ */
+const typescriptImpl = {
   parse(src: string): FilterParserResponse<NumberFilter> {
     if (src.match(/^\s*$/)) {
       return {parsed: null, log: []};
@@ -63,5 +68,25 @@ export const NumberFilterExpression = {
       }
     }
     return `no unparse for ${JSON.stringify(nc)}`;
+  },
+};
+
+export const NumberFilterExpression = {
+  parse(src: string): FilterParserResponse<NumberFilter> {
+    const rust = rustFilterCore();
+    if (rust) {
+      return JSON.parse(
+        rust.parseNumber(src)
+      ) as FilterParserResponse<NumberFilter>;
+    }
+    return typescriptImpl.parse(src);
+  },
+
+  unparse(nc: NumberFilter | null): string {
+    const rust = rustFilterCore();
+    if (rust) {
+      return rust.unparseNumber(JSON.stringify(nc ?? null));
+    }
+    return typescriptImpl.unparse(nc);
   },
 };

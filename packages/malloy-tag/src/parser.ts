@@ -11,6 +11,7 @@ import type {
 import {MOTLYSession, isRef, isEnvRef} from '@malloydata/motly-ts-parser';
 import {Tag} from './tags';
 import type {TagParse, TagError, TagLocation} from './tags';
+import {motlyWasmSession} from './motly-core';
 
 /**
  * Where a MOTLY fragment came from in the host source.
@@ -137,7 +138,15 @@ export class TagParser {
   private origins = new Map<number, SourceOrigin>();
 
   constructor() {
-    this.session = new MOTLYSession();
+    // The one dispatch point. With MALLOY_RUST_CORE unset this is exactly
+    // `new MOTLYSession()`; with it set, the session is MOTLY's own Rust
+    // compiled to WASM. Everything downstream — hydrate, the type guards,
+    // location resolution — is unchanged, because both produce the same
+    // plain-data node tree. See ./motly-core.ts.
+    const WasmSession = motlyWasmSession();
+    this.session = WasmSession
+      ? (new WasmSession() as unknown as MOTLYSession)
+      : new MOTLYSession();
   }
 
   /**
