@@ -55,6 +55,7 @@ import type {EventStream} from '../../runtime_types';
 import {sqlKey} from '../../model/sql_block';
 import {mkModelDef} from '../../model/utils';
 // fork-only
+import {driveEnabled, noteFixtureDriven} from '../../model/ast-substitute';
 import {noteImportsOverBase} from '../../model/live-inputs';
 
 export function pretty(thing: unknown): string {
@@ -537,8 +538,11 @@ export class TestTranslator extends MalloyTranslator {
     );
     this.grammarRule = options.rootRule ?? 'malloyDocument';
     this.update({urls: {[testURI]: testSrc}});
+    // fork-only: under MALLOY_RUST_AST_DRIVE this root's host loop is the test
+    // itself — see `DriveTally.fixtureDriven`.
+    if (driveEnabled()) noteFixtureDriven(this);
     // fork-only: this root's imported files compile over its `internalModel`
-    // (`TestImportTranslator`), which the recorders note in the live inputs.
+    // (`TestImportTranslator`), which the seam tells the crate.
     noteImportsOverBase(this);
     if (options.internalModel !== undefined) {
       this.internalModel = options.internalModel;

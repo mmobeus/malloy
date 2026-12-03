@@ -8,8 +8,13 @@ import {isStringFilter} from './filter_interface';
 import {parse as peggyStringParser} from './lib/fexpr_string_parser';
 import {escape} from './clause_utils';
 import {run_parser} from './peggy_parse';
+import {rustFilterCore} from './rust-core';
 
-export const StringFilterExpression = {
+/**
+ * The TypeScript implementation. This is what runs unless the experimental Rust
+ * core is explicitly enabled — see ./rust-core.ts and RUST-PORT-NOTICE.md.
+ */
+const typescriptImpl = {
   parse(src: string): FilterParserResponse<StringFilter> {
     if (src.match(/^\s*$/)) {
       return {parsed: null, log: []};
@@ -73,5 +78,25 @@ export const StringFilterExpression = {
       case 'none':
         return sc.not ? '-none' : 'none';
     }
+  },
+};
+
+export const StringFilterExpression = {
+  parse(src: string): FilterParserResponse<StringFilter> {
+    const rust = rustFilterCore();
+    if (rust) {
+      return JSON.parse(
+        rust.parseString(src)
+      ) as FilterParserResponse<StringFilter>;
+    }
+    return typescriptImpl.parse(src);
+  },
+
+  unparse(sc: StringFilter | null): string {
+    const rust = rustFilterCore();
+    if (rust) {
+      return rust.unparseString(JSON.stringify(sc ?? null));
+    }
+    return typescriptImpl.unparse(sc);
   },
 };

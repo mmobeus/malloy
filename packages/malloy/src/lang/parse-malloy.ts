@@ -19,6 +19,16 @@ import {isSourceDef, mkSafeRecord} from '../model/malloy_types';
 import {dependencyURLs, mkModelDef, mkModelID} from '../model/utils';
 // fork-only, see model/source-texts.ts
 import {noteSources, noteSchemas, noteExtendBase} from '../model/source-texts';
+// fork-only, see model/ast-substitute.ts
+import {
+  astSubstitute,
+  DIAG_VAR,
+  markServed,
+  noteDiag,
+  restsOnServedModel,
+  skippedMarker,
+} from '../model/ast-substitute';
+import type {CrateProblems} from '../model/ast-substitute';
 import type {LiveInputs} from '../model/live-inputs';
 import {importsCompileOverBase} from '../model/live-inputs';
 // fork-only, see model/diag-recorder.ts
@@ -668,6 +678,115 @@ class TranslateStep implements TranslationStep {
         } else {
           that.modelDef = docCompile.modelDef;
           that.modelWasModified = docCompile.modelWasModified;
+          // **fork-only — the `source -> IR` substitution seam.**
+          // Here rather than anywhere else because this is the branch on which
+          // the need loop is OVER: `doc.compile()` returned a `modelDef` rather
+          // than `needs`, so every schema, dialect and import this model asked
+          // for is already resolved and sitting in the four zones below. The
+          // shim answers the crate from THOSE and never performs I/O.
+          //
+          // Inert unless `MALLOY_RUST_AST` is set; returns upstream's own
+          // object unchanged on every path but a clean serve.
+          const live = liveInputsOf(that, extendingModel);
+          let crateProblems: CrateProblems | undefined;
+          // **`dependencies` is filled HERE, before the seam runs**, from the
+          // same call the RESPONSE below makes. Left to the response, the seam
+          // would see `mkModelDef`'s empty default and a tree it served would
+          // be overwritten. Filled here, the crate's tree is compared with
+          // upstream's real one and a served tree survives.
+          that.modelDef = {
+            ...that.modelDef,
+            dependencies: that.getDependencyTree(),
+          };
+          const upstreamModelDef = that.modelDef;
+          that.modelDef = astSubstitute(
+            that.modelDef as unknown as Record<string, unknown>,
+            live,
+            p => {
+              crateProblems = p;
+            }
+          ) as unknown as typeof that.modelDef;
+          if (that.modelDef !== upstreamModelDef) {
+            markServed(that, that.modelDef);
+          }
+          // **`MALLOY_RUST_AST_DIAG` — the crate's diagnostics ARE the
+          // problems.** Agreement counts only when the crate's diagnostic is
+          // substituted and the test still passes. A rejection replaces the
+          // log; an ANSWER over a model upstream rejected empties it, because
+          // the crate said nothing and is judged on that; a decline keeps
+          // upstream's log. Fork-only and off by default.
+          if (process.env[DIAG_VAR] && crateProblems) {
+            const logger = that.root.logger;
+            // **AN IMPORTED FILE'S ARM JUDGES ITS OWN ENTRIES.** The logger is
+            // the root's, so an error the importer logged above the import is
+            // in it while the imported file compiles. Resetting the whole log
+            // would erase the importer's own errors, and the check at the end
+            // of this step would then answer the imported model where the
+            // language answers none. A child keeps every entry at a url outside
+            // its own files, ahead of its own.
+            const own = new Set(that.getDependencies());
+            const foreign =
+              that === that.root
+                ? []
+                : logger
+                    .getLog()
+                    .filter(m => m.at?.url !== undefined && !own.has(m.at.url));
+            const ownErrors = logger
+              .getLog()
+              .some(m => m.severity !== 'warn' && !foreign.includes(m));
+            const reset = () => {
+              logger.reset();
+              for (const m of foreign) logger.log(m);
+            };
+            if (crateProblems.kind === 'rejected') {
+              reset();
+              for (const d of crateProblems.diagnostics) {
+                logger.log(d as LogMessage);
+              }
+              noteDiag('served', live);
+            } else if (ownErrors) {
+              reset();
+              if (restsOnServedModel(that, extendingModel)) {
+                // **TAINTED, not silenced.** Upstream's rejection may be about
+                // the crate's OWN earlier answer — the extend base or an import
+                // it served — so it can be credited to neither side. Emptying
+                // it would pass tests STRICT fails; keeping it would credit the
+                // crate with upstream's detection. One marker error fails both
+                // kinds of test.
+                logger.log({
+                  code: 'rust-diag-tainted',
+                  severity: 'error',
+                  message:
+                    'MALLOY_RUST_AST_DIAG: upstream rejected a model built on a crate-served model, and the crate answered',
+                } as unknown as LogMessage);
+                noteDiag('tainted', live);
+              } else {
+                // **SKIPPED, not silenced**: an answer that skipped a query
+                // did not judge it.
+                const marker = skippedMarker(crateProblems);
+                if (marker) {
+                  logger.log(marker as unknown as LogMessage);
+                  noteDiag('skipped', live);
+                } else {
+                  noteDiag('silenced', live);
+                }
+              }
+            } else {
+              // **AN ANSWER'S WARNINGS ARE THE CRATE'S.** The reference
+              // compiled and so did the crate, so the only diagnostics in play
+              // are warnings, and the rule above holds one severity down:
+              // agreement counts only when the crate's diagnostic is the one in
+              // the log. Keeping the reference's warnings would let a test pass
+              // under DIAG on a warning the crate never sent. The list may be
+              // EMPTY, and an empty list empties the log — that is the crate
+              // being judged on its silence, as the branch above judges it.
+              reset();
+              for (const d of crateProblems.diagnostics) {
+                logger.log(d as LogMessage);
+              }
+              noteDiag('warned', live);
+            }
+          }
         }
       } else {
         that.root.logError(
@@ -687,7 +806,9 @@ class TranslateStep implements TranslationStep {
       this.response = {
         modelDef: {
           ...that.modelDef,
-          dependencies: that.getDependencyTree(),
+          // the seam's, when it served one; upstream's own otherwise (the
+          // object above already carries it — see the seam call site)
+          dependencies: that.modelDef.dependencies ?? that.getDependencyTree(),
           references: that.references.toArray(),
           imports: [...that.imports],
         },
@@ -1432,6 +1553,8 @@ export class MalloyTranslator extends MalloyTranslation {
     this.root = this;
     this.urlTranslators.set(rootURL, this);
     this.logger = new BaseMessageLogger(eventStream);
+    // Fork-only: see `BaseMessageLogger.deferEvents`.
+    if (process.env[DIAG_VAR]) this.logger.deferEvents();
     if (preload) {
       this.update(preload);
     }
@@ -1586,6 +1709,9 @@ export class MalloyTranslator extends MalloyTranslation {
   translate(extendingModel?: ModelDef): TranslateResponse {
     this.lockZonesIfRestricted();
     const response = super.translate(extendingModel);
+    // Fork-only: under `MALLOY_RUST_AST_DIAG` the events wait for the final,
+    // substituted log (`BaseMessageLogger.deferEvents`).
+    if (response.final === true) this.logger.flushEvents();
     // **Fork-only: the one place every final `problems` list exists** —
     // a rejected model never reaches `compileQuery`, where the query recorder
     // sits. No-op unless a diagnostics corpus is being recorded.

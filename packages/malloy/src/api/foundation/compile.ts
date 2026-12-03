@@ -5,6 +5,16 @@
 
 import type {LogMessage} from '../../lang';
 import * as queryRecorder from '../../model/query-recorder';
+// fork-only: the crate drives the compile under MALLOY_RUST_AST_DRIVE
+import {
+  driveCompile,
+  driveEnabled,
+  driveSkippedByFault,
+  isDeclaredRoot,
+  noteEmptyText,
+  noteNotDriven,
+  noteUpstreamRounds,
+} from '../../model/ast-substitute';
 import {MalloyTranslator} from '../../lang';
 import type {
   Connection,
@@ -382,9 +392,107 @@ export class Malloy {
         virtualMap
       );
     }
+    // **THE CRATE DRIVES FIRST — `MALLOY_RUST_AST_DRIVE`.** Inert without the
+    // variable. The crate's need loop runs against THIS function's fetchers
+    // before the translator's first round; the translator then runs as the
+    // oracle, and `astSubstitute` at its end serves the drive answer.
+    //
+    // **A pre-parsed translator carries its text** in its own `importZone`
+    // (as `{kind: 'text'}`; a model there has none), where the seam reads `src`
+    // for the same compile, so it is driven from there. A compile with no text at all is counted rather than driven. An
+    // EMPTY text is not driven either: the replay path declines it as
+    // `no-source`, so counting it as a compile would inflate `compiles`.
+    if (driveEnabled() && !driveSkippedByFault()) {
+      const driveText =
+        source !== undefined
+          ? source
+          : parse !== undefined
+            ? textOf(parse._translator.root.importZone.get(_url))
+            : undefined;
+      if (parse !== undefined && isDeclaredRoot(parse._translator)) {
+        // a TestTranslator handed in pre-parsed (terminal-model-hook.spec): its
+        // own loop already ran, and the seam counts it as the fixture it is
+      } else if (typeof driveText !== 'string') {
+        noteNotDriven(_url);
+      } else if (driveText.length === 0) {
+        noteEmptyText();
+      } else {
+        await driveCompile({
+          url: _url,
+          src: driveText,
+          importBaseURL: importBaseURL.toString(),
+          extending: model?._modelDef,
+          restrictedMode: restrictedMode ?? false,
+          ...(virtualMap
+            ? {
+                virtualMap: Object.fromEntries(
+                  [...virtualMap].map(([c, m]) => [c, Object.fromEntries(m)])
+                ),
+              }
+            : {}),
+          host: {
+            readURL: async (u: URL) => (await readURL(urlReader, u)).contents,
+            cachedModel: async (u: URL) => {
+              if (cacheManager === undefined) return undefined;
+              const cached = await cacheManager.getCachedModelDef(
+                urlReader,
+                u.toString()
+              );
+              return cached
+                ? {
+                    contents: cached.modelDef.contents,
+                    exports: cached.modelDef.exports,
+                    // its own import tree, for the seam to splice under it
+                    dependencies: cached.modelDef.dependencies,
+                  }
+                : undefined;
+            },
+            dialectOf: async (name?: string) =>
+              (await connections.lookupConnection(name)).dialectName,
+            fetchTable: async (connectionName: string, tablePath: string) => {
+              const connection =
+                await connections.lookupConnection(connectionName);
+              const key = `${connectionName}:${tablePath}`;
+              const {schemas, errors} = await Malloy.safelyFetchTableSchema(
+                connection,
+                {[key]: tablePath},
+                {refreshTimestamp}
+              );
+              // fork-only: a failed fetch carries upstream's own message to the drive,
+              // which answers it as `{error}`.
+              if (schemas[key] === undefined && errors?.[key] !== undefined) {
+                throw new Error(errors[key]);
+              }
+              return schemas[key] as unknown as
+                Record<string, unknown> | undefined;
+            },
+            fetchSQL: async (connectionName: string, selectStr: string) => {
+              const conn = await connections.lookupConnection(connectionName);
+              const resolved = await conn.fetchSchemaForSQLStruct(
+                {connection: connectionName, selectStr},
+                {refreshTimestamp}
+              );
+              // fork-only: a fetch the connection answered as failed is `{error}`, the
+              // message as upstream's loop hands it to the translator.
+              if (
+                resolved.structDef === undefined &&
+                resolved.error !== undefined
+              ) {
+                return {error: resolved.error};
+              }
+              return resolved.structDef as unknown as
+                Record<string, unknown> | undefined;
+            },
+          },
+        });
+      }
+    }
+    let upstreamRounds = 0;
     for (;;) {
+      upstreamRounds++;
       const result = translator.translate(model?._modelDef);
       if (result.final) {
+        if (driveEnabled()) noteUpstreamRounds(upstreamRounds);
         if (result.modelDef) {
           await cacheManager?.setCachedModelDef(url.toString(), {
             modelDef: result.modelDef,
@@ -819,4 +927,11 @@ export class Malloy {
       );
     }
   }
+}
+
+// fork-only: an imported url's text; none for a model supplied in its place.
+function textOf(
+  code: {kind: string; text?: string} | undefined
+): string | undefined {
+  return code?.kind === 'text' ? code.text : undefined;
 }

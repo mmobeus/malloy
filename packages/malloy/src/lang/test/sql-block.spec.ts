@@ -12,6 +12,8 @@ import {
 } from './test-translator';
 import './parse-expects';
 import {MalloyTranslator} from '../parse-malloy';
+// fork-only: a raw translator this test drives itself is a FIXTURE root
+import {driveEnabled, noteFixtureDriven} from '../../model/ast-substitute';
 
 describe('connection sql()', () => {
   const selStmt = 'SELECT * FROM aTable';
@@ -109,6 +111,7 @@ describe('connection sql()', () => {
 
     // this tests the underlying api that .extendModel calls
     const extModel = new MalloyTranslator('sqlblocktest://main');
+    if (driveEnabled()) noteFixtureDriven(extModel);
     extModel.update({
       urls: {'sqlblocktest://main': 'run: malloy_source -> { select: * }'},
     });
