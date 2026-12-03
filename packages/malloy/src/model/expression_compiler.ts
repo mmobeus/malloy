@@ -48,6 +48,8 @@ import {
   type UngroupSet,
 } from './field_instance';
 import {FilterCompilers} from './filter_compilers';
+// --- fork-only, see expr-recorder.ts
+import * as exprRecorder from './expr-recorder';
 import type {SQLExprElement} from './utils';
 import {
   exprMap,
@@ -338,6 +340,22 @@ export function exprToSQL(
 
   // Compile the copy, setting .sql on all nodes
   const compiled = compileExpr(resultSet, context, exprCopy, state, false);
+
+  // --- fork-only: record what the walk emits (see expr-recorder.ts).
+  // Inert unless MALLOY_EXPR_CORPUS is set. Recorded AFTER compilation and
+  // from `exprToTranslate`, not `exprCopy`: compileExpr decorates its copy
+  // with `.sql` on every node, so recording the copy would store the answer
+  // inside the input and let a replay read it back out.
+  exprRecorder.record(
+    resultSet,
+    context,
+    exprToTranslate,
+    state,
+    resultSet.getQueryInfo(),
+    context.root().structDef,
+    resultSet.root().turtleDef,
+    compiled.sql!
+  );
 
   return compiled.sql!;
 }

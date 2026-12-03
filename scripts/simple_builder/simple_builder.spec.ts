@@ -23,7 +23,13 @@ import {Runtime, Manifest, EMPTY_BUILD_MANIFEST} from '@malloydata/malloy';
 
 import {DuckDBConnection} from '@malloydata/db-duckdb';
 
-const ROOT = path.resolve(__dirname, '../../.tmp/simple_builder_test');
+// **Per PROCESS** — fork-only. A constant ROOT is shared by every jest process
+// that selects this project, and `freshRoot()` deletes it, so two concurrent
+// runs would remove each other's manifest and tables.
+const ROOT = path.resolve(
+  __dirname,
+  `../../.tmp/simple_builder_test-${process.pid}`
+);
 const FLIGHTS_PARQUET = path.resolve(
   __dirname,
   '../../test/data/malloytest-parquet/flights.parquet'
@@ -484,24 +490,33 @@ test('persist name that needs canonicalizing', async () => {
 test('runtime queries with and without manifest', async () => {
   await freshRoot();
 
-  const connection = new DuckDBConnection({
-    name: 'duckdb',
-    databasePath: ':memory:',
-    workingDirectory: path.dirname(MODEL_FILE),
-  });
+  // **Opened AFTER `build()` has closed its own** — fork-only. `build()` opens
+  // a `:memory:` connection with this same working directory, which is the
+  // same `activeDBs` share key, and runs `CREATE TABLE flights`. Opened first,
+  // this connection's async init could register the instance before
+  // `build()`'s looked it up, the two would share one database, and the CREATE
+  // below would fail with *Table "flights" already exists*.
+  let connection: DuckDBConnection | undefined;
 
   try {
     await writeFile(MODEL_FILE, MODEL_V1);
     await build(BUILD_OPTS);
 
+    connection = new DuckDBConnection({
+      name: 'duckdb',
+      databasePath: ':memory:',
+      workingDirectory: path.dirname(MODEL_FILE),
+    });
+    const conn = connection;
+
     // The sample writes a SQL script rather than executing it, so materialize
     // its output here to query against.
-    await connection.runSQL(
+    await conn.runSQL(
       `CREATE OR REPLACE TABLE flights AS SELECT * FROM parquet_scan('${FLIGHTS_PARQUET}')`
     );
     const buildSql = await readFile(SQL_FILE, 'utf-8');
     for (const stmt of buildSql.split(';\n').filter(s => s.trim())) {
-      await connection.runRawSQL(stmt);
+      await conn.runRawSQL(stmt);
     }
 
     const manifest = new Manifest();
@@ -510,7 +525,7 @@ test('runtime queries with and without manifest', async () => {
     const runtime = new Runtime({
       connections: {
         lookupConnection: async (name?: string): Promise<Connection> => {
-          if (!name || name === 'duckdb') return connection;
+          if (!name || name === 'duckdb') return conn;
           throw new Error(`Unknown connection: ${name}`);
         },
       },
@@ -544,7 +559,7 @@ test('runtime queries with and without manifest', async () => {
       'the built table and the inlined source return the same rows'
     );
   } finally {
-    await connection.close();
+    await connection?.close();
     await rm(ROOT, {recursive: true, force: true});
   }
 });

@@ -20,11 +20,13 @@ import type {
 } from './malloy_types';
 import {activeName, isSourceDef, isAtomic} from './malloy_types';
 import {StageWriter} from './stage_writer';
-import {StandardSQLDialect, type Dialect} from '../dialect';
+import {StandardSQLDialect, getDialect, type Dialect} from '../dialect';
 import type {Connection} from '../connection/types';
 import type {ModelRootInterface} from './query_node';
 import {QueryStruct, isScalarField} from './query_node';
 import type {QueryModel, QueryResults} from './query_model_contract';
+// --- fork-only, see query-recorder.ts
+import * as queryRecorder from './query-recorder';
 import {rowDataToNumber} from '../api/row_data_utils';
 import {MalloyCompileError} from './malloy_compile_error';
 
@@ -229,10 +231,37 @@ export class QueryModelImpl implements QueryModel, ModelRootInterface {
         this.dialect.sqlFinalStage(ret.lastStageName, [])
       );
     }
+    const compiledSql = ret.stageWriter.generateSQLStages();
+    // --- fork-only: record the string that reaches the database (tier 1).
+    //
+    // **The dialect comes from the output struct, NOT from `this.dialect`.**
+    // `QueryModelImpl.dialect` is initialised to `StandardSQLDialect` and is
+    // never assigned — recording it would label every case `standardsql`
+    // whatever actually ran. (`compileQuery` reads it four lines below for
+    // `hasFinalStage`, under upstream's own comment that this is "broken on
+    // duckDB waiting on a real fix".)
+    const recordedDialect = ret.structs[0]?.dialect ?? '';
+    queryRecorder.record(
+      this.modelDef,
+      query,
+      prepareResultOptions,
+      recordedDialect,
+      compiledSql,
+      // **The dialect OBJECT, for `sqlNowExpr()` as the host has it now.**
+      // Upstream's suite mocks that method to pin "now", and a recorded answer
+      // holding a frozen timestamp cannot be replayed by a dialect that would
+      // emit `LOCALTIMESTAMP`. Looked up rather than threaded, because
+      // `QueryResults` carries the dialect's NAME and not the dialect.
+      recordedDialect ? tryGetDialect(recordedDialect) : undefined,
+      // **The third argument of this method**, which reaches `loadQuery` as
+      // `emitFinalStage` and decides whether postgres wraps the result. Not a
+      // `prepareResultOptions` key, so nothing else was recording it.
+      finalize
+    );
     return {
       lastStageName: ret.lastStageName,
       malloy: ret.malloy,
-      sql: ret.stageWriter.generateSQLStages(),
+      sql: compiledSql,
       structs: ret.structs,
       sourceExplore,
       sourceFilters: query.filterList,
@@ -374,4 +403,18 @@ export function getResultStructDefForView(
     () => undefined
   );
   return queryQueryQuery.getResultStructDef();
+}
+
+/**
+ * `getDialect` without the throw.
+ *
+ * Fork-only, for `query-recorder.ts`. A recorder must never change what the
+ * suite does, and `getDialect` throws on an unknown name.
+ */
+function tryGetDialect(name: string): {sqlNowExpr?: () => string} | undefined {
+  try {
+    return getDialect(name);
+  } catch {
+    return undefined;
+  }
 }
