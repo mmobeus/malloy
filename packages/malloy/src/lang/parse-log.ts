@@ -48,11 +48,35 @@ export class BaseMessageLogger implements MessageLogger {
    */
   log(logMsg: LogMessage): void {
     this.rawLog.push(logMsg);
+    if (!this.deferring) this.emit(logMsg);
+  }
+
+  private emit(logMsg: LogMessage): void {
     this.eventStream?.emit(`translation-${logMsg.severity}`, {
       code: logMsg.code,
       data: logMsg.data,
       message: logMsg.message,
     });
+  }
+
+  /**
+   * **Fork-only, `MALLOY_RUST_AST_DIAG` alone.**
+   * The DIAG substitution REPLACES the log after the translator has written
+   * it. Emitting as each entry is logged would emit it twice — once as
+   * upstream logged it, once as the crate's copy is re-logged. Deferred, the
+   * `translation-*` events come once, from the FINAL log: the log a test such
+   * as `events.spec.ts` judges. Off by default; nothing else calls it.
+   */
+  private deferring = false;
+  deferEvents(): void {
+    this.deferring = true;
+  }
+
+  /** Emit the final log's events and stop deferring. */
+  flushEvents(): void {
+    if (!this.deferring) return;
+    this.deferring = false;
+    for (const m of this.rawLog) this.emit(m);
   }
 
   reset(): void {

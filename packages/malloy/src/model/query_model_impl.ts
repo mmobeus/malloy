@@ -27,6 +27,7 @@ import {QueryStruct, isScalarField} from './query_node';
 import type {QueryModel, QueryResults} from './query_model_contract';
 // --- fork-only, see query-recorder.ts
 import * as queryRecorder from './query-recorder';
+import {substituteQuerySQL} from './query-substitute';
 import {rowDataToNumber} from '../api/row_data_utils';
 import {MalloyCompileError} from './malloy_compile_error';
 
@@ -241,6 +242,25 @@ export class QueryModelImpl implements QueryModel, ModelRootInterface {
     // `hasFinalStage`, under upstream's own comment that this is "broken on
     // duckDB waiting on a real fix".)
     const recordedDialect = ret.structs[0]?.dialect ?? '';
+    // --- fork-only: substitute the Rust whole-query compiler, and COUNT.
+    //
+    // Off unless `MALLOY_RUST_QUERY` is set. On, the Rust's SQL is used when it
+    // has one and upstream's is used when it declines — and both are compared,
+    // which this seam can do and the filter seam cannot, because here both
+    // answers exist at once.
+    const substitutedSql = substituteQuerySQL(
+      this.modelDef,
+      query,
+      prepareResultOptions,
+      compiledSql,
+      // Both the name and the object, the same pair `queryRecorder.record`
+      // takes below: the corpus keys on the NAME, and `sqlNowExpr()` needs the
+      // object.
+      recordedDialect,
+      recordedDialect ? tryGetDialect(recordedDialect) : undefined,
+      // The third argument of this method — see the parameter's docstring.
+      finalize
+    );
     queryRecorder.record(
       this.modelDef,
       query,
@@ -261,7 +281,7 @@ export class QueryModelImpl implements QueryModel, ModelRootInterface {
     return {
       lastStageName: ret.lastStageName,
       malloy: ret.malloy,
-      sql: compiledSql,
+      sql: substitutedSql,
       structs: ret.structs,
       sourceExplore,
       sourceFilters: query.filterList,
