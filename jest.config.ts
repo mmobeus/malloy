@@ -9,6 +9,29 @@ process.env['TZ'] = 'America/Los_Angeles';
 // downstream like a native binary, so the core stays CJS.)
 const transformIgnoreModules = ['@motherduck/wasm-client'].join('|');
 
+// **Fork-only specs. NOT PART OF MALLOY** — see RUST-PORT-NOTICE.md.
+//
+// Unit tests of TypeScript this fork ADDS (`answer-recorder.ts`,
+// `provenance.ts`). They cannot live in the `ours` corpus, which holds `.malloy`
+// models and has no representation for a TypeScript unit test — so the fork is
+// the right home for them.
+//
+// **They must not sit inside `malloy-core`.** With
+// `MALLOY_RUST_QUERY_STRICT=1` that project's figure is reported as *"N of
+// Malloy's own tests pass on the Rust core"*, and a row that measures
+// someone else's suite must not count ours.
+//
+// Only the duckdb STRICT run selects `malloy-core`; postgres and mysql select
+// `db-all` alone, so this moves the duckdb row and no other.
+//
+// **ONE list, used twice below** — excluded from `malloy-core`, collected by the
+// `fork-only` project. Two lists would drift, and a drift here is silent in
+// precisely the direction that re-inflates the row.
+const forkOnlySpecs = [
+  'packages/malloy/src/model/answer-recorder.spec.ts',
+  'packages/malloy/src/model/provenance.spec.ts',
+];
+
 const defaultConfig: Config = {
   preset: 'ts-jest',
   setupFilesAfterEnv: ['<rootDir>/test/jest.setup.ts', 'jest-expect-message'],
@@ -55,10 +78,36 @@ const config: Config = {
   testTimeout: 100000,
   verbose: true,
   testEnvironment: 'node',
+  // **Opt-in worker cap, for running two jest drivers at once.**
+  //
+  // Unset -- which is every case upstream is ever in, and the default here --
+  // this is `undefined` and jest behaves exactly as before. The port's
+  // instruments set it when they deliberately run concurrently: two drivers
+  // against this one checkout collide on resource pressure rather than on
+  // files (both trees are `git status` clean after a full run).
+  //
+  // A string is what an env var gives; jest accepts `"2"` and `"50%"` alike, so
+  // it is passed through rather than coerced.
+  //
+  // **Spread, not `maxWorkers: … || undefined`.** An explicit `undefined` is
+  // NOT the same as omitting the key -- jest validates the key's presence and
+  // dies with *"maxWorkers has to be of type string or number"*, which would
+  // break the unset case, the one upstream is always in. The key must be absent.
+  ...(process.env['JEST_MAX_WORKERS']
+    ? {maxWorkers: process.env['JEST_MAX_WORKERS']}
+    : {}),
   projects: [
     {
       ...defaultConfig,
       displayName: 'malloy-core',
+      // The fork-only specs are excluded HERE and collected by the `fork-only`
+      // project below, so this project counts upstream's tests and nothing
+      // else. Spreading defaultConfig's own patterns rather than replacing
+      // them: dropping `/node_modules/` here would be a very quiet disaster.
+      testPathIgnorePatterns: [
+        ...(defaultConfig.testPathIgnorePatterns ?? []),
+        ...forkOnlySpecs.map(p => `/${p.replace(/\./g, '\\.')}$`),
+      ],
       roots: [
         '<rootDir>/packages/malloy/',
         '<rootDir>/packages/malloy-filter/',
@@ -123,6 +172,17 @@ const config: Config = {
       displayName: 'connector-unit',
       roots: ['<rootDir>/packages/'],
       testMatch: ['<rootDir>/packages/malloy-db-*/**/*.unit.spec.ts'],
+    },
+    {
+      // **Ours, counted apart.** Not selected by any instrument's
+      // `--selectProjects` list, which is deliberate: that is what keeps them
+      // out of every recorded figure. They are RUN by `conformance.sh` in
+      // the alumen repo -- without that they would stop running anywhere,
+      // and the point is to attribute them, not lose them.
+      ...defaultConfig,
+      displayName: 'fork-only',
+      roots: ['<rootDir>/packages/malloy/'],
+      testMatch: forkOnlySpecs.map(p => `<rootDir>/${p}`),
     },
     {
       ...defaultConfig,
