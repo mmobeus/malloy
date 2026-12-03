@@ -86,6 +86,8 @@ import {
 import {nodeToLiteralValue} from '../util';
 import {locationContainsPosition} from '../../lang/utils';
 import {ReferenceList} from '../../lang/reference-list';
+// fork-only — the corpus recorder's terminal-model stash; see the constructor.
+import * as queryRecorder from '../../model/query-recorder';
 import type {Taggable} from './taggable';
 
 type ComponentSourceDef = TableSourceDef | SQLSourceDef | QuerySourceDef;
@@ -1257,6 +1259,15 @@ export class Model implements Taggable {
      */
     private readonly runtimeContext?: RuntimeContext
   ) {
+    // --- fork-only: the corpus recorder's TERMINAL-MODEL stash.
+    //
+    // `queryRecorder.record()` runs inside `compileQuery`, with the model as it
+    // stands at that moment; a `#@ persist` model's later sources do not exist
+    // yet and the suites never compile a query late enough for them to. **A
+    // `Model` is only ever built from a COMPLETED translation**, so this is the
+    // one place the terminal `contents` is in hand. Returns immediately unless
+    // `MALLOY_QUERY_CORPUS` is set. See `noteModel`.
+    queryRecorder.noteModel(modelDef);
     this.references = new ReferenceList(
       fromSources[0] ?? '',
       modelDef.references ?? []
