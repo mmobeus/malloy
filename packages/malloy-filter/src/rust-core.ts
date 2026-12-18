@@ -42,8 +42,8 @@ const ENABLE_VAR = 'MALLOY_RUST_CORE';
 const PATH_VAR = 'MALLOY_RUST_CORE_PATH';
 
 /** In the alumen checkout `MALLOY_RS` names, else in `alumen` checked out beside the `malloy` repo. */
-const DEFAULT_RELATIVE_PATH = '../../../../alumen/crates/malloy-filter-wasm/pkg';
-const IN_ALUMEN = 'crates/malloy-filter-wasm/pkg';
+const DEFAULT_RELATIVE_PATH = '../../../../alumen/crates/alumen-filter-wasm/pkg';
+const IN_ALUMEN = 'crates/alumen-filter-wasm/pkg';
 
 let cached: RustFilterCore | undefined;
 let loadError: Error | undefined;
@@ -99,7 +99,7 @@ export function rustFilterCore(): RustFilterCore | undefined {
     return fail(
       `${ENABLE_VAR} is set but the Rust filter core could not be loaded from ${location}\n` +
         `  ${detail}\n` +
-        `Build it with:  wasm-pack build crates/malloy-filter-wasm --target nodejs\n` +
+        `Build it with:  wasm-pack build crates/alumen-filter-wasm --target nodejs\n` +
         `Or set ${PATH_VAR} to the built package directory.`
     );
   }

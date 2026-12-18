@@ -62,7 +62,7 @@ const FAULT_VAR = 'MALLOY_RUST_CORE_FAULT';
  *
  * # Why this belongs in the shim and not in a patched build
  *
- * Taking the measurement by editing `crates/malloy-filter-wasm/src/lib.rs`,
+ * Taking the measurement by editing `crates/alumen-filter-wasm/src/lib.rs`,
  * rebuilding the wasm, running the gate, restoring, and rebuilding again is
  * four transitions, each a chance to leave the tree stale. **A measurement that
  * expensive is taken once and then quoted long after it stops being true.** An
@@ -167,8 +167,8 @@ export function rustCoreMode(): string {
 }
 
 /** In the alumen checkout `MALLOY_RS` names, else in `alumen` checked out beside the `malloy` repo. */
-const DEFAULT_RELATIVE_PATH = '../../../../../alumen/crates/malloy-filter-wasm/pkg';
-const IN_ALUMEN = 'crates/malloy-filter-wasm/pkg';
+const DEFAULT_RELATIVE_PATH = '../../../../../alumen/crates/alumen-filter-wasm/pkg';
+const IN_ALUMEN = 'crates/alumen-filter-wasm/pkg';
 
 /**
  * The dialects the port claims.
@@ -384,7 +384,7 @@ export function rustSqlCore(): RustSqlCore | undefined {
     return fail(
       `${ENABLE_VAR} is set but the Rust SQL core could not be loaded from ${location}\n` +
         `  ${detail}\n` +
-        'Build it with:  wasm-pack build crates/malloy-filter-wasm --target nodejs\n' +
+        'Build it with:  wasm-pack build crates/alumen-filter-wasm --target nodejs\n' +
         `Or set ${PATH_VAR} to the built package directory.`
     );
   }

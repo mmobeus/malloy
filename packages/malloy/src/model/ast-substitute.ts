@@ -274,8 +274,8 @@ function load(): RustAst | null {
     const dir =
       process.env[PATH_VAR] ??
       (process.env['MALLOY_RS']
-        ? path.join(process.env['MALLOY_RS'], 'crates/malloy-ast-wasm/pkg')
-        : path.resolve(__dirname, '../../../../../alumen/crates/malloy-ast-wasm/pkg'));
+        ? path.join(process.env['MALLOY_RS'], 'crates/alumen-ast-wasm/pkg')
+        : path.resolve(__dirname, '../../../../../alumen/crates/alumen-ast-wasm/pkg'));
     mod = require(dir) as RustAst;
   } catch (e) {
     // **A loader that fails silently** lets the suite go green having
@@ -283,7 +283,7 @@ function load(): RustAst | null {
     throw new Error(
       `${ENABLE_VAR} is set but the Rust ast compiler could not be loaded: ` +
         `${e instanceof Error ? e.message : String(e)}\n` +
-        'Build it with: wasm-pack build crates/malloy-ast-wasm --target nodejs'
+        'Build it with: wasm-pack build crates/alumen-ast-wasm --target nodejs'
     );
   }
   return mod;

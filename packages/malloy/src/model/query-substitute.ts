@@ -89,8 +89,8 @@ function load(): RustQuery | null {
     const dir =
       process.env[PATH_VAR] ??
       (process.env['MALLOY_RS']
-        ? path.join(process.env['MALLOY_RS'], 'crates/malloy-query-wasm/pkg')
-        : path.resolve(__dirname, '../../../../../alumen/crates/malloy-query-wasm/pkg'));
+        ? path.join(process.env['MALLOY_RS'], 'crates/alumen-query-wasm/pkg')
+        : path.resolve(__dirname, '../../../../../alumen/crates/alumen-query-wasm/pkg'));
     core = require(dir) as RustQuery;
   } catch (e) {
     // **A loader that failed silently** would let the suite go green having
@@ -98,7 +98,7 @@ function load(): RustQuery | null {
     throw new Error(
       `${ENABLE_VAR} is set but the Rust query compiler could not be loaded: ` +
         `${e instanceof Error ? e.message : String(e)}\n` +
-        'Build it with: wasm-pack build crates/malloy-query-wasm --target nodejs'
+        'Build it with: wasm-pack build crates/alumen-query-wasm --target nodejs'
     );
   }
   return core;

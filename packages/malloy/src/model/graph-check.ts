@@ -59,8 +59,8 @@ function load(): RustGraph | null {
     const dir =
       process.env[PATH_VAR] ??
       (process.env['MALLOY_RS']
-        ? path.join(process.env['MALLOY_RS'], 'crates/malloy-graph-wasm/pkg')
-        : path.resolve(__dirname, '../../../../../alumen/crates/malloy-graph-wasm/pkg'));
+        ? path.join(process.env['MALLOY_RS'], 'crates/alumen-graph-wasm/pkg')
+        : path.resolve(__dirname, '../../../../../alumen/crates/alumen-graph-wasm/pkg'));
 
     core = require(dir) as RustGraph;
   } catch (e) {
@@ -69,7 +69,7 @@ function load(): RustGraph | null {
     throw new Error(
       `${ENABLE_VAR} is set but the Rust graph could not be loaded: ` +
         `${e instanceof Error ? e.message : String(e)}\n` +
-        'Build it with: wasm-pack build crates/malloy-graph-wasm --target nodejs'
+        'Build it with: wasm-pack build crates/alumen-graph-wasm --target nodejs'
     );
   }
   return core;
